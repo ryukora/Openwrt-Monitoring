@@ -26,20 +26,7 @@ if [ -f "$outage_file" ]; then
 fi
 
 #---------------------------------------------------------------------------------------------------------#
-###----If its the first of the month, drop the vnstat interface and recreate----###
-#Find WAN Interface for vnstat to monitor
-gateway_ip=$(ip route | awk '/default/ {print $3}')
-wan_iface=$(ip route | awk -v ip="$gateway_ip" '$0~ip {print $5}')
-#Get Date
-bi=$(date +%d)
-if [ "$bi" = "01" ] && [ -n "$wan_iface" ]
-then
-    vnstat --remove -i "$wan_iface" --force
-    vnstat --add -i "$wan_iface"
-    /etc/init.d/vnstat restart
-
-else
-    echo "It is not the 1st of the month, so vnstat will not drop the interface to recreate"
-fi
+# The vnStat database is not reset on the 1st of the month anymore.
+# 1-minute-script.sh reads the current month's total directly, and vnStat keeps the older months.
 
 #---------------------------------------------------------------------------------------------------------#

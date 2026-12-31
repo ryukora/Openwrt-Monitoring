@@ -132,8 +132,9 @@ config statistics 'collectd_exec'
 
 config statistics 'collectd_interface'
 	option enable '1'
-	option Interfaces 'br-lan'
 	option IgnoreSelected '0'
+	list Interfaces 'br-lan'
+	list Interfaces 'eth1'
 
 config statistics 'collectd_ipstatistics'
 	option enable '0'

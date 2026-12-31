@@ -16,6 +16,10 @@
 #                                          # (normally detected automatically)
 #   GL_TEMP=1 sh ./routersetup.sh ...      # force (1) or skip (0) the GL.iNet
 #                                          # temperature/fan collector
+#   NETIFY=1 sh ./routersetup.sh ...       # use (1) or don't use (0) netifyd without
+#                                          # being asked (CPU-intensive, default: no)
+#   WAN_WATCH=0 sh ./routersetup.sh ...    # don't restart collectd after an internet
+#                                          # outage / WAN reconnect (default: do it)
 #
 # "Home Server" = the Linux machine that runs Docker (Prometheus, Grafana,
 # collectd-exporter). It is NOT the router's own IP.
@@ -24,6 +28,7 @@
 
 REPO_BASE="https://raw.githubusercontent.com/ryukora/Openwrt-Monitoring/main"
 COLLECTD_PORT="25826"
+NLBWMON_BUFFER="4194304"
 PING_HOSTS="1.1.1.1 8.8.8.8 9.9.9.9"
 BACKUP_DATE="$(date +%Y%m%d-%H%M%S)"
 
@@ -53,7 +58,7 @@ for ARG in "$@"; do
     case "$ARG" in
         -y|--yes) ASSUME_YES=1 ;;
         -h|--help)
-            sed -n '2,24p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
+            sed -n '2,28p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) HOMESERVER="$ARG" ;;
@@ -183,6 +188,31 @@ if [ "$ASSUME_YES" != "1" ]; then
 fi
 
 # ------------------------------------------------------------------------------
+# Netify (optional, off by default because netifyd is CPU-intensive)
+# ------------------------------------------------------------------------------
+
+case "${NETIFY:-}" in
+    1) USE_NETIFY=1 ;;
+    0) USE_NETIFY=0 ;;
+    *)
+        USE_NETIFY=0
+        if [ "$ASSUME_YES" != "1" ]; then
+            echo ""
+            echo "Netify (optional) fills the GeoMap, Top Countries, Top Sites and Traffic panels."
+            echo "It inspects all traffic and is CPU-intensive on the router."
+            printf "Install Netify? (y/N): "
+            read -r NETIFY_ANSWER
+            case "$NETIFY_ANSWER" in
+                [Yy]|[Yy][Ee][Ss]) USE_NETIFY=1 ;;
+            esac
+        fi
+        ;;
+esac
+
+NETIFY_PKG=""
+[ "$USE_NETIFY" = "1" ] && NETIFY_PKG="netifyd"
+
+# ------------------------------------------------------------------------------
 # OpenWrt version & package manager
 # ------------------------------------------------------------------------------
 
@@ -262,7 +292,7 @@ openssh-sftp-server
 vnstat2
 vnstati2
 luci-app-vnstat2
-netifyd
+$NETIFY_PKG
 collectd
 collectd-mod-rrdtool
 collectd-mod-network
@@ -348,7 +378,35 @@ download_file \
 
 if [ -f /etc/config/nlbwmon ]; then
     uci -q set nlbwmon.@nlbwmon[0].refresh_interval='10s'
+
+    # Bigger netlink buffer. When it overflows, nlbwmon loses traffic data and logs
+    # "Netlink receive failure: Out of memory" (it is not the router's RAM).
+    CURRENT_BUFFER="$(uci -q get nlbwmon.@nlbwmon[0].netlink_buffer_size)"
+    case "$CURRENT_BUFFER" in ""|*[!0-9]*) CURRENT_BUFFER=0 ;; esac
+    if [ "$CURRENT_BUFFER" -lt "$NLBWMON_BUFFER" ]; then
+        uci -q set nlbwmon.@nlbwmon[0].netlink_buffer_size="$NLBWMON_BUFFER"
+    else
+        NLBWMON_BUFFER="$CURRENT_BUFFER"
+    fi
     uci commit nlbwmon
+
+    # The kernel caps that buffer at net.core.rmem_max, so raise the limit too
+    RMEM_MAX="$(cat /proc/sys/net/core/rmem_max 2>/dev/null)"
+    if [ "${RMEM_MAX:-0}" -lt "$NLBWMON_BUFFER" ]; then
+        mkdir -p /etc/sysctl.d
+        {
+            echo "# nlbwmon netlink buffer (written by routersetup.sh)"
+            echo "net.core.rmem_max=$NLBWMON_BUFFER"
+        } > /etc/sysctl.d/21-nlbwmon.conf
+        sysctl -q -w net.core.rmem_max="$NLBWMON_BUFFER" >/dev/null 2>&1
+    fi
+
+    RMEM_MAX="$(cat /proc/sys/net/core/rmem_max 2>/dev/null)"
+    if [ "${RMEM_MAX:-0}" -ge "$NLBWMON_BUFFER" ]; then
+        ok "nlbwmon netlink buffer: $NLBWMON_BUFFER bytes"
+    else
+        warn "net.core.rmem_max could not be raised to $NLBWMON_BUFFER, nlbwmon may log 'Out of memory'"
+    fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -379,6 +437,28 @@ download_file \
     "/etc/hotplug.d/dhcp/99-new-device"
 
 chmod +x /etc/hotplug.d/dhcp/99-new-device
+
+# collectd-wan-watch: service that restarts collectd after an internet outage
+# or a WAN reconnect (WAN_WATCH=0 to turn it off)
+WAN_WATCH_INIT="/etc/init.d/collectd-wan-watch"
+
+if [ "${WAN_WATCH:-1}" = "0" ]; then
+    if [ -x "$WAN_WATCH_INIT" ]; then
+        "$WAN_WATCH_INIT" stop >/dev/null 2>&1
+        "$WAN_WATCH_INIT" disable >/dev/null 2>&1
+    fi
+    echo "collectd-wan-watch is off (WAN_WATCH=0)"
+else
+    download_file \
+        "${REPO_BASE}/Router/scripts/collectd-wan-watch.sh" \
+        "/usr/sbin/collectd-wan-watch.sh"
+
+    download_file \
+        "${REPO_BASE}/Router/init.d/collectd-wan-watch" \
+        "$WAN_WATCH_INIT"
+
+    chmod +x /usr/sbin/collectd-wan-watch.sh "$WAN_WATCH_INIT"
+fi
 
 # ------------------------------------------------------------------------------
 # Prometheus Lua collectors
@@ -462,9 +542,13 @@ add_cron "*/1 * * * * /usr/bin/packet-loss.sh"
 . /lib/functions/network.sh
 
 WAN_IF=""
-WAN_DEV=""
+WAN_DEV=""      # e.g. pppoe-wan or eth0
+WAN_PHYS=""     # device below it, e.g. eth0 for pppoe-wan
 network_find_wan WAN_IF
-[ -n "$WAN_IF" ] && network_get_device WAN_DEV "$WAN_IF"
+if [ -n "$WAN_IF" ]; then
+    network_get_device WAN_DEV "$WAN_IF"
+    network_get_physdev WAN_PHYS "$WAN_IF"
+fi
 
 # ------------------------------------------------------------------------------
 # LAN detection
@@ -584,7 +668,19 @@ fi
 
 NETIFYD_CONF="/etc/netifyd.conf"
 
-if [ -n "$LAN_IP" ] && [ -f "$NETIFYD_CONF" ]; then
+if [ "$USE_NETIFY" != "1" ]; then
+    # Not wanted: turn off a netifyd left by an earlier run, but keep the package
+    if [ -x /etc/init.d/netifyd ]; then
+        /etc/init.d/netifyd stop >/dev/null 2>&1
+        /etc/init.d/netifyd disable >/dev/null 2>&1
+        ok "Netify is off (netifyd stopped and disabled)"
+        if [ "$PKG_MANAGER" = "apk" ]; then
+            echo "       To uninstall it: apk del netifyd"
+        else
+            echo "       To uninstall it: opkg remove netifyd"
+        fi
+    fi
+elif [ -n "$LAN_IP" ] && [ -f "$NETIFYD_CONF" ]; then
     backup_file "$NETIFYD_CONF"
     if ! grep -q '^\[socket\]' "$NETIFYD_CONF"; then
         # no [socket] section yet: add one (keep the local unix socket too)
@@ -662,6 +758,19 @@ for HOST in $PING_HOSTS; do
     uci add_list $LS.collectd_ping.Hosts="$HOST"
 done
 
+# Interface traffic: also record the WAN (stock config has only br-lan).
+# Used by the "(Kernel, WAN)" panels. Entries you added yourself are kept.
+uci set $LS.collectd_interface=statistics
+uci set $LS.collectd_interface.enable='1'
+if [ "$(uci -q get $LS.collectd_interface.IgnoreSelected)" != "1" ]; then
+    uci set $LS.collectd_interface.IgnoreSelected='0'
+    IFACE_LIST="$(uci -q get $LS.collectd_interface.Interfaces)"
+    uci -q delete $LS.collectd_interface.Interfaces
+    for DEV in $(echo "${IFACE_LIST:-br-lan}" "$WAN_DEV" "$WAN_PHYS" | tr ' ' '\n' | awk 'NF && !seen[$0]++'); do
+        uci add_list $LS.collectd_interface.Interfaces="$DEV"
+    done
+fi
+
 # DHCP leases count
 uci set $LS.collectd_dhcpleases=statistics
 uci set $LS.collectd_dhcpleases.enable='1'
@@ -716,7 +825,7 @@ restart_service() {
 restart_service cron
 restart_service vnstat
 restart_service nlbwmon
-restart_service netifyd
+[ "$USE_NETIFY" = "1" ] && restart_service netifyd
 restart_service prometheus-node-exporter-lua
 [ "$DNSMASQ_CHANGED" = "1" ] && restart_service dnsmasq
 
@@ -727,6 +836,8 @@ if [ -x /etc/init.d/luci_statistics ]; then
     /etc/init.d/luci_statistics restart >/dev/null 2>&1
     echo "  restarted luci_statistics + collectd"
 fi
+
+[ "${WAN_WATCH:-1}" = "0" ] || restart_service collectd-wan-watch
 
 # LuCI caches menus/pages
 rm -rf /tmp/luci-modulecache/ /tmp/luci-indexcache* 2>/dev/null
@@ -770,7 +881,17 @@ else
     warn "Prometheus exporter is NOT running. Check: logread -e prometheus"
 fi
 
-if command -v netifyd >/dev/null 2>&1; then
+if [ "${WAN_WATCH:-1}" != "0" ]; then
+    if pgrep -f collectd-wan-watch.sh >/dev/null 2>&1; then
+        ok "collectd-wan-watch is running"
+    else
+        warn "collectd-wan-watch is NOT running. Check: logread -e collectd-wan-watch"
+    fi
+fi
+
+if [ "$USE_NETIFY" != "1" ]; then
+    ok "Netify not used (to use it: run again with NETIFY=1)"
+elif command -v netifyd >/dev/null 2>&1; then
     ok "netifyd installed"
 else
     warn "netifyd not installed"
@@ -799,7 +920,8 @@ echo "  /etc/config/prometheus-node-exporter-lua.bak.$BACKUP_DATE"
 echo ""
 echo "Next steps:"
 echo "  - In Docker/prometheus.yml on the Home Server, scrape ${LAN_IP:-<router-ip>}:9100"
-echo "  - In Docker/netify-log.sh on the Home Server, set router=${LAN_IP:-<router-ip>}"
+[ "$USE_NETIFY" = "1" ] && \
+    echo "  - In Docker/netify-log.sh on the Home Server, set router=${LAN_IP:-<router-ip>}"
 echo "  - LuCI -> Statistics -> Graphs shows data after about 1 minute"
 echo ""
 echo "Useful checks:"

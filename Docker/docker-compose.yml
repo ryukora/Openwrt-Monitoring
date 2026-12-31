@@ -61,10 +61,14 @@ services:
       - log_limit=10000
 
 #####################################################################################
+# loki, enhance_middleware and promtail are only needed for the Netify logs.
+# They start only when Docker/.env contains COMPOSE_PROFILES=netify
+# (serverSetup.sh writes that file).
   loki:
     image: grafana/loki:2.4.1
     container_name: loki
     restart: always
+    profiles: ["netify"]
     ports:
       - 3100:3100
     expose:
@@ -77,6 +81,7 @@ services:
     image: nihiue/loki_enhance_middleware:latest
     container_name: lokimiddleware
     restart: always
+    profiles: ["netify"]
     environment:
       - LOKI_HOST=http://loki:3100
       - WORKER_COUNT=1
@@ -90,6 +95,7 @@ services:
     image: grafana/promtail:latest
     container_name: promtail
     restart: always
+    profiles: ["netify"]
     volumes:
       - /var/log:/var/log:ro     
       - ./promtail-config.yaml:/etc/promtail/promtail-config.yaml

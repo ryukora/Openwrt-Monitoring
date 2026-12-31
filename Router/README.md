@@ -10,17 +10,19 @@ The Scripts will output "Reports" to /tmp/ location as *.out.
 The Prometheus lua files will read these "Reports.out" files and parse the data for prometheus to scrape. 
 
 In the Scripts folder:
-  >1-hour-script.sh - mainly used to restart netify
+  >1-hour-script.sh - mainly used to restart netify (optional, see the main README)
   
   >1-min-script.sh - Get your WanIP, Run VNstat monthly report, Restart Netify if service is not running
   
   >5-min-script.sh - Get your WanIP, Run VNstat monthly report, Restart Netify if service is not running
   
-  >12am-script.sh - Backup vnstat.db, Remove new_device file, and if its the 1st of the month, drop vnstat DB
+  >12am-script.sh - Backup vnstat.db, Remove new_device file and the outage log (the vnstat history is kept)
   
   >device-status-ping.sh -- Ping devices on network to see if they are online
   
   >new_device.sh -- Check if new devices are found on network (WIP Doesnt work yet)
+  
+  >collectd-wan-watch.sh -- Restarts collectd after an internet outage or a WAN reconnect. Copied to /usr/sbin and started by init.d/collectd-wan-watch
   
   >packet-loss.sh -- This will monitor packetloss by pinging google 40 times a minute and gather the packetloss rate
   
@@ -30,6 +32,10 @@ In the Scripts folder:
   >device-ping-status.lua -- will read /tmp/device-status.out and collect data
 
 >gl-router-temp.lua -- Will read /tmp/tempstats.out (written by 15-second-script.sh) and collect data. Installed on GL.iNet devices only (force with GL_TEMP=1 / skip with GL_TEMP=0)
+
+>internet-outage.lua -- Will read /tmp/wan_monitor.log (written by internet-outage.sh) and report each outage with its length in seconds
+
+>nat_traffic.lua -- Bytes per source, destination and destination port from /proc/net/nf_conntrack
 
 >netify.lua -- Will read /tmp/netify.out and collect data
 
@@ -49,6 +55,9 @@ In the nlbw2collectd folder (per-device traffic, works with nftables / fw4):
 >lua.conf -- copied to /etc/collectd/conf.d. Loaded because routersetup.sh sets `luci_statistics.collectd.Include='/etc/collectd/conf.d'`
 
 In Prometheus the values show up as `collectd_nlbwmon_ipt_bytes_total{nlbwmon="nlbwmon_rx"|"nlbwmon_tx", type="<device>"}`.
+
+In the init.d folder:
+>collectd-wan-watch -- service file, copied to /etc/init.d
 
 In the collectd-lua folder:
 >device-status.lua -- Prometheus collector for /tmp/device-status.out (copied to /usr/lib/lua/prometheus-collectors)

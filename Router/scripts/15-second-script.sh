@@ -105,8 +105,12 @@ fi
   if [ "$HAS_ARP" -eq 1 ]; then
     # /proc/net/arp format (header then rows):
     # IP address HW type Flags HW address Mask Device
+    # The leases are read first, so IPs that have a lease are not listed twice.
+    LEASES_IN="$LEASES_FILE"
+    [ "$HAS_LEASES" -eq 1 ] || LEASES_IN=/dev/null
     awk -v OFS="|" '
-      NR>1 {
+      part=="leases" { seen_ip[$3]=1; next }
+      FNR>1 {
         ip=$1; mac=$4
         if (ip=="" || mac=="" || mac=="00:00:00:00:00:00") next
         # Skip if the IP has already been seen in leases
@@ -123,7 +127,7 @@ fi
 
         print "Unknown", mac, ip, "ARP Only"
       }
-    ' "$ARP_FILE"
+    ' part=leases "$LEASES_IN" part=arp "$ARP_FILE"
   fi
 
   # 3) IPv6 neighbors (optional)

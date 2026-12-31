@@ -90,6 +90,29 @@ if ! is_yes "$CONTINUE_SETUP"; then
 fi
 
 # ------------------------------------------------------------------------------
+# Netify (optional)
+# ------------------------------------------------------------------------------
+
+# Default is NO: netifyd is CPU-intensive on the router.
+# NETIFY=1 or NETIFY=0 skips the question.
+case "${NETIFY:-}" in
+    1|0)
+        USE_NETIFY="$NETIFY"
+        ;;
+    *)
+        echo ""
+        echo "Netify (optional) fills the GeoMap, Top Countries, Top Sites and Traffic panels."
+        echo "It needs netifyd on the router (CPU-intensive) plus Loki and Promtail here."
+        read -rp "Use Netify? (y/N): " USE_NETIFY
+        if [[ "$USE_NETIFY" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; then
+            USE_NETIFY=1
+        else
+            USE_NETIFY=0
+        fi
+        ;;
+esac
+
+# ------------------------------------------------------------------------------
 # Required Packages
 # ------------------------------------------------------------------------------
 
@@ -229,20 +252,36 @@ fi
 
 chmod +x netify-log.sh
 
+# docker compose reads .env by itself, so a later "docker compose up -d" in this
+# folder starts the same containers. Without the profile, Loki, its middleware
+# and Promtail are left out.
+if [[ "$USE_NETIFY" == "1" ]]; then
+    echo "COMPOSE_PROFILES=netify" > .env
+else
+    echo "COMPOSE_PROFILES=" > .env
+fi
+
 # ------------------------------------------------------------------------------
 # Cronjob
 # ------------------------------------------------------------------------------
 
+sudo rm -f /etc/cron.d/netify-log-cronjob
+
+if [[ "$USE_NETIFY" == "1" ]]; then
+
 echo ""
 echo "Creating cronjob..."
-
-sudo rm -f /etc/cron.d/netify-log-cronjob
 
 sudo bash -c "cat > /etc/cron.d/netify-log-cronjob <<EOF
 */1 * * * * root $DOCKER_DIR/netify-log.sh >> /var/log/crontab.netify.txt 2>&1
 EOF"
 
 sudo chmod 644 /etc/cron.d/netify-log-cronjob
+
+else
+    echo ""
+    echo "Netify not used: no cronjob, Loki and Promtail are skipped."
+fi
 
 # ------------------------------------------------------------------------------
 # AdGuard Option
@@ -292,6 +331,17 @@ echo ""
 echo "Router IP:"
 echo "$ROUTER_IP"
 echo ""
-echo "Cron Job:"
-echo "/etc/cron.d/netify-log-cronjob"
+if [[ "$USE_NETIFY" == "1" ]]; then
+    echo "Cron Job:"
+    echo "/etc/cron.d/netify-log-cronjob"
+    echo ""
+    echo "Run routersetup.sh on the router with Netify too (NETIFY=1)."
+else
+    echo "Netify: not used"
+    OLD_CONTAINERS="$(sudo docker ps -a --format '{{.Names}}' 2>/dev/null | grep -xE 'loki|lokimiddleware|promtail' | tr '\n' ' ' || true)"
+    if [[ -n "$OLD_CONTAINERS" ]]; then
+        echo "Containers from an earlier Netify setup still exist. To remove them:"
+        echo "  sudo docker rm -f $OLD_CONTAINERS"
+    fi
+fi
 echo ""

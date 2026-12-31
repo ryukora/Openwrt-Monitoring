@@ -31,15 +31,16 @@
   * Packet loss monitoring via shell script, pinging Google 40 times
   * Speedtest monitoring via shell script -- (kind of broken, hit/miss, I'll explain below)
   * DNS Stats via AdguardHome Container in Docker
-  * GeoIP Map for Destination (provided by Netify logs, see Docker/netify-log.sh)
-  * Device Traffic Panel via netify-log.sh (provided by Netify logs). Src + Dst + Port + GeoInfo
+  * GeoIP Map for Destination (optional, provided by Netify logs, see Docker/netify-log.sh)
+  * Device Traffic Panel via netify-log.sh (optional, provided by Netify logs). Src + Dst + Port + GeoInfo
   * Device Status (Hostname + IP + Status Online or Offline)
   * System Resources monitoring (CPU/MEM/Load/etc) via Prometheus on the Router
-  * Monthly Bandwidth monitoring via vnStat2 (cleared monthly on the 1st via crontab)
+  * Monthly Bandwidth monitoring via vnStat2 (older months are kept)
   * WAN Speeds via Prometheus
   * Live traffic per device (nlbwmon -> collectd)
   * Traffic per client for the last 2 hours (nlbwmon -> collectd)
   * New Devices Connected to Network via hotplug script
+  * collectd restarts by itself after an internet outage or WAN reconnect (collectd-wan-watch)
   * Destination IP / Port count and NAT Traffic (nat_traffic collector in Prometheus)
 ```
 
@@ -50,28 +51,29 @@
 * A Linux Home Server running Docker + Docker Compose. `Docker/docker-compose.yml` has all the containers needed:
   * Prometheus - scrapes and stores the data
   * Grafana - displays the graphs (add Prometheus as the data source)
-  * Loki + Promtail - collect and process Netify logs created by `netify-log.sh`
+  * Loki + Promtail (optional, only with Netify) - collect and process Netify logs created by `netify-log.sh`
   * AdGuardHome (optional, `docker-compose-extras.yml`) - blocks Ads/etc.
   * collectd-exporter - receives collectd data from the router on **udp/25826** and exposes it to Prometheus
   * Adguard-exporter - collects data from AdGuardHome
-  * `netify-log.sh` - opens a connection to netifyd on the router and writes a local JSON log
+  * `netify-log.sh` (optional, only with Netify) - opens a connection to netifyd on the router and writes a local JSON log
 
 ### Router (OpenWrt 24.10 / 25.12+)
 * Custom shell scripts (in `/usr/bin`) that write report files to `/tmp/*.out`:
-  * `1-hour-script.sh` - restarts Netify
+  * `1-hour-script.sh` - restarts Netify (does nothing useful without it)
   * `1-minute-script.sh` - WAN/public IP, vnStat monthly report, nlbwmon CSV, starts the internet outage monitor
   * `5-minute-script.sh` - not used at the moment
-  * `12am-script.sh` - backs up vnstat.db, clears the new device file, and on the 1st of the month resets vnStat
+  * `12am-script.sh` - backs up vnstat.db, clears the new device file and the outage log
   * `15-second-script.sh` - client list (DHCP + ARP), also published at `http://<router-ip>/clientlist.html`
   * `device-status-ping.sh` - pings devices on the network to see if they are online
   * `new_device.sh` / `99-new-device` (hotplug) - detects new devices on the network
   * `packet-loss.sh` - pings Google 40 times a minute and records the packet loss
   * `speedtest.sh` - netperf speed test (if it doesn't run, the third-party server probably blocked your IP)
+* `collectd-wan-watch` (service, script in `/usr/sbin`) - restarts collectd after an internet outage or a WAN reconnect
 * Prometheus (`prometheus-node-exporter-lua`, port 9100) - CPU, memory, network, etc. plus the custom Lua collectors in `Router/lua`
 * collectd (`luci-app-statistics`) - ping, interfaces, DHCP leases and per-device traffic, sent to the Home Server
 * nlbwmon - per-device traffic accounting (works with nftables)
 * vnStat2 - monthly WAN bandwidth usage
-* Netifyd - deep-packet inspection agent that detects network protocols and applications
+* Netifyd (optional, off by default) - deep-packet inspection agent that detects network protocols and applications. CPU-intensive
 
 <br>
 
@@ -105,15 +107,16 @@ If you enter the **router's own IP** as the Home Server IP, collectd sends its d
   ```
   * It asks for your **Router IP** and writes it into `Docker/prometheus.yml` and `Docker/netify-log.sh`
   * It asks if you want to install Docker; if it's already installed, that step is skipped
-  * It creates the netify cron job in `/etc/cron.d/netify-log-cronjob`
+  * It asks if you want Netify (Enter = **No**, see [Netify is optional](#netify-is-optional)). Only with Yes it starts Loki + Promtail and creates the cron job `/etc/cron.d/netify-log-cronjob`
   * For `(Y/n)` questions, pressing **Enter** means **Yes**. For `(y/N)` questions, Enter means **No**
 
-* Optional log cleanup cron jobs (`sudo crontab -e`):
+* Optional log cleanup cron jobs, only with Netify (`sudo crontab -e`):
   ```
   0 * * * * find /var/log/netify/ -name "netify.log*" -size +256M -delete
   0 0 * * * find /var/log/netify/ -type f -name "netify-cron.log*" -mtime +7 -exec rm -f {} \;
   ```
-* Import `OpenWRT-Dashboard-new_2025-5-18.json` into Grafana.
+* Import `OpenWRT-Dashboard-new-2026-11-18.json` into Grafana.
+  * The WAN panels use the device `eth0`. If your WAN port has another name, change it in those panels (list the names on the router with `ip link`).
 
 <br>
 
@@ -127,13 +130,13 @@ chmod +x ./routersetup.sh
 sh ./routersetup.sh
 ```
 
-The script asks for one thing only: the **Home Server IP** (see [Which IP is which?](#which-ip-is-which)).
-At `Continue? (Y/n)` you can just press **Enter** (= Yes).
+The script asks for the **Home Server IP** (see [Which IP is which?](#which-ip-is-which)).
+At `Continue? (Y/n)` you can just press **Enter** (= Yes), and at `Install Netify? (y/N)` too (= No).
 
 Non-interactive usage:
 ```
 sh ./routersetup.sh 192.168.1.10        # Home Server IP as argument
-sh ./routersetup.sh 192.168.1.10 -y     # also skip the confirmation
+sh ./routersetup.sh 192.168.1.10 -y     # no questions (Netify = No)
 ```
 
 The LAN interface does not have to be called `lan`. The script asks the router which of its own addresses it uses to reach the Home Server (`ip route get <home-server-ip>`) and uses the interface that has that address (for example `vlan10_lan` on `br-lan.10`). It never picks an interface in the `wan` firewall zone. If detection fails, set the name yourself (list the names with `ubus list network.interface.*`):
@@ -147,31 +150,55 @@ GL_TEMP=1 sh ./routersetup.sh 192.168.1.10    # install anyway
 GL_TEMP=0 sh ./routersetup.sh 192.168.1.10    # skip / remove
 ```
 
+### Netify is optional
+netifyd inspects all traffic, which is CPU-intensive on the router, so it is **off by default**. Without it only four panels stay empty: GeoMap, Top Countries, Top Sites and Traffic. Everything else works.
+
+```
+NETIFY=1 sh ./routersetup.sh 192.168.1.10     # router: use Netify, don't ask
+NETIFY=0 sh ./routersetup.sh 192.168.1.10     # router: don't use it, don't ask
+sudo NETIFY=1 ./serverSetup.sh                # Home Server: same option
+```
+
+* If netifyd is already installed and you choose No, the script stops and disables it. To uninstall it: `apk del netifyd` (25.12+) or `opkg remove netifyd` (24.10).
+* On the Home Server, Loki, its middleware and Promtail start only when `Docker/.env` contains `COMPOSE_PROFILES=netify`. `serverSetup.sh` writes that file. If you start the containers by hand and want Netify: `echo "COMPOSE_PROFILES=netify" > .env` in the `Docker` folder, then `docker compose up -d`.
+
+### collectd-wan-watch
+A small service that checks the internet every 15 seconds. It restarts collectd when the internet comes back after an outage (two failed checks in a row), or when the WAN IP changed (for example a quick PPPoE reconnect). It waits a random 30-300 seconds first and checks the connection again.
+
+```
+logread -e collectd-wan-watch                    # what it did
+WAN_WATCH=0 sh ./routersetup.sh 192.168.1.10     # turn it off
+```
+
 You can run the script again at any time, for example to change the Home Server IP or to repair the configuration. It does not create duplicate cron jobs or duplicate collectd servers.
 
 <pre>
 routersetup.sh does the following:
 * Detects OpenWrt version and package manager (apk on 25.12+, opkg on 24.10)
-* Installs: curl, netperf, nlbwmon, vnstat2, netifyd, openssh-sftp-server,
+* Installs: curl, netperf, nlbwmon, vnstat2, openssh-sftp-server, netifyd (only if you want it),
   collectd + modules (rrdtool, network, ping, dhcpleases, lua, ...), luci-app-statistics,
   prometheus-node-exporter-lua + extra collectors
 * Copies the custom scripts to /usr/bin and the Lua collectors to /usr/lib/lua/prometheus-collectors
   (gl-router-temp.lua only on GL.iNet devices, removed elsewhere)
 * Installs nlbw2collectd (per-device traffic from nlbwmon into collectd)
 * Adds the scripts to crontab
+* Installs and starts the collectd-wan-watch service (WAN_WATCH=0 to skip)
 * Detects the LAN interface (any name, e.g. lan, vlan10_lan) and sets the Prometheus exporter
   to listen on it (port 9100)
 * Configures collectd with uci (no manual LuCI setup needed):
     - data interval 10 seconds
     - Network output -> Home Server IP, udp/25826
     - Ping 1.1.1.1, 8.8.8.8, 9.9.9.9
+    - Interface traffic of the WAN device too (and the port below it, e.g. eth0 for PPPoE)
     - DHCP leases, RRDtool (LuCI graphs), include /etc/collectd/conf.d
     - Firewall (iptables) plugin disabled (not usable with nftables)
 * Disables any enabled collectd plugin whose collectd-mod-* package is missing
   (otherwise collectd refuses to start)
 * Tests the collectd configuration before restarting it
 * Adds the WAN device to vnStat, sets nlbwmon refresh to 10s
-* Sets netifyd to listen on the router LAN IP (for netify-log.sh), adds a [socket] section if missing
+* Raises the nlbwmon netlink buffer to 4 MB (/etc/sysctl.d/21-nlbwmon.conf)
+* With Netify: sets netifyd to listen on the router LAN IP (for netify-log.sh), adds a [socket] section if missing.
+  Without: stops and disables netifyd if it is installed
 * Restarts the services and prints a validation summary
 * Backs up changed configs as *.bak.&lt;date&gt;
 </pre>
@@ -205,6 +232,7 @@ The "template IP" was the **example IP that was written in the config file** (th
 | `collectd_rrdtool.enable` | `1` | needed for LuCI -> Statistics -> Graphs |
 | `collectd_network.enable` + `collectd_network_server.host` | `1` + `10.0.5.5` | **example** Home Server IP, port `25826` |
 | `collectd_ping` | `1.1.1.1 8.8.8.8 9.9.9.9` | Internet Connection / Network Health panels |
+| `collectd_interface.Interfaces` | `br-lan eth1` | LAN bridge + **example** WAN device, for the "(Kernel, WAN)" panels |
 | `collectd_dhcpleases.enable` | `1` | DHCP leases count |
 | `collectd_iptables.enable` | `0` | Firewall plugin, not usable with nftables |
 
@@ -232,7 +260,7 @@ Make sure every plugin enabled in it has its package installed (`collectd-mod-pi
   * Output plugins: **RRDTool** enabled (otherwise LuCI shows "No RRD data found")
   * **Do NOT configure the Firewall plugin** on OpenWrt 22.03+ (24.10, 25.12). It reads iptables rules, and fw4 uses nftables, so LuCI shows `TypeError: Cannot convert undefined or null to object` and there is nothing to monitor. The old screenshot `CollectD1-firewall.PNG` is for OpenWrt 21.02 only. Per-device traffic comes from nlbwmon now.
 
-* **netifyd** (done by the script when the LAN interface is detected)
+* **netifyd** (only with Netify, done by the script when the LAN interface is detected)
   * `netify-log.sh` on the Home Server connects to netifyd on the router, so netifyd must listen on the router's LAN IP:
     <pre>
     [socket]
@@ -308,6 +336,17 @@ From the old script restarting wrtbwmon (iptables-based, doesn't work on nftable
 
 **`udhcpc: started ... no lease, failing` during setup**
 Harmless. dnsmasq checks at restart whether another DHCP server exists on the LAN. "no lease" means there is none, which is good.
+
+**`nlbwmon: Netlink receive failure: Out of memory` / `Unable to dump conntrack: No buffer space available`**
+Not the router's RAM. nlbwmon receives connection data from the kernel through a buffer, and when that buffer is full, some traffic is not counted. nlbwmon asks for 512 KB, but the kernel limit `net.core.rmem_max` is lower by default. The new `routersetup.sh` raises both to 4 MB. By hand:
+```
+echo "net.core.rmem_max=4194304" > /etc/sysctl.d/21-nlbwmon.conf
+sysctl -w net.core.rmem_max=4194304
+uci set nlbwmon.@nlbwmon[0].netlink_buffer_size='4194304'
+uci commit nlbwmon
+/etc/init.d/nlbwmon restart
+```
+If it still shows up on a very busy network, use `8388608` in all three places. The script keeps a bigger value if you set one.
 
 **Per-device traffic panels are empty**
 * `logread -e nlbw` and `nlbw -c json -g ip` on the router must show data

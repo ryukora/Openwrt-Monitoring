@@ -1,4 +1,15 @@
 #!/bin/sh
+#
+# Restart collectd after an internet outage or a WAN reconnect (new WAN IP).
+# Runs as a service: /etc/init.d/collectd-wan-watch
+# Log: logread -e collectd-wan-watch
+
+CHECK_INTERVAL=15   # seconds between checks
+FAIL_LIMIT=2        # failed checks in a row before it counts as an outage
+
+log() {
+    logger -t collectd-wan-watch "$*"
+}
 
 # Internet connectivity check
 check_internet() {
@@ -7,51 +18,75 @@ check_internet() {
 }
 
 # Random delay between 30 and 300 seconds
+# (hexdump, because OpenWrt's BusyBox has no "od" by default)
 random_delay() {
-    echo $(( $(od -An -N4 -tu4 /dev/urandom | tr -d ' ') % 271 + 30 ))
+    n="$(hexdump -n 2 -e '1/2 "%u"' /dev/urandom 2>/dev/null)"
+    case "$n" in
+        ""|*[!0-9]*) n=$$ ;;
+    esac
+    echo $(( n % 271 + 30 ))
 }
 
+# Current WAN IPv4 address (empty when WAN is down)
+wan_ip() {
+    WAN_IF=""
+    WAN_ADDR=""
+    network_flush_cache
+    network_find_wan WAN_IF
+    [ -n "$WAN_IF" ] && network_get_ipaddr WAN_ADDR "$WAN_IF"
+    echo "$WAN_ADDR"
+}
+
+. /lib/functions/network.sh
+
 # Initial connection state
-if check_internet; then
-    was_down=0
-else
+was_down=0
+fails=0
+if ! check_internet; then
     was_down=1
-    logger -t collectd-wan-watch "Internet is down at startup"
+    log "Internet is down at startup"
 fi
+last_ip="$(wan_ip)"
 
 while true; do
+    reason=""
+
     if check_internet; then
+        fails=0
+        ip="$(wan_ip)"
 
-        # Internet has recovered after an outage
         if [ "$was_down" -eq 1 ]; then
-            delay=$(random_delay)
-
-            logger -t collectd-wan-watch \
-                "Internet recovered, waiting ${delay}s before restarting collectd"
-
-            sleep "$delay"
-
-            # Verify connectivity again after the delay
-            if check_internet; then
-                /etc/init.d/collectd restart
-
-                logger -t collectd-wan-watch \
-                    "Internet is reachable, collectd restarted"
-
-                was_down=0
-            else
-                logger -t collectd-wan-watch \
-                    "Internet disconnected again, waiting for recovery"
-            fi
+            reason="Internet recovered"
+        elif [ -n "$ip" ] && [ -n "$last_ip" ] && [ "$ip" != "$last_ip" ]; then
+            # Reconnected so fast that no outage was noticed (e.g. PPPoE)
+            reason="WAN IP changed"
         fi
-
+        # First address seen (WAN had none at startup)
+        [ -n "$last_ip" ] || last_ip="$ip"
     else
-        if [ "$was_down" -eq 0 ]; then
-            logger -t collectd-wan-watch "Internet disconnected"
+        fails=$((fails + 1))
+        if [ "$was_down" -eq 0 ] && [ "$fails" -ge "$FAIL_LIMIT" ]; then
+            was_down=1
+            log "Internet disconnected"
         fi
-
-        was_down=1
     fi
 
-    sleep 15
+    if [ -n "$reason" ]; then
+        delay="$(random_delay)"
+        log "$reason, waiting ${delay}s before restarting collectd"
+        sleep "$delay"
+
+        # Verify connectivity again after the delay
+        if check_internet; then
+            /etc/init.d/collectd restart
+            log "Internet is reachable, collectd restarted"
+            was_down=0
+            last_ip="$(wan_ip)"
+        else
+            log "Internet disconnected again, waiting for recovery"
+            was_down=1
+        fi
+    fi
+
+    sleep "$CHECK_INTERVAL"
 done

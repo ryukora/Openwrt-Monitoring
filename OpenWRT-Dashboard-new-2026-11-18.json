@@ -17135,7 +17135,7 @@
                       "spec": {
                         "editorMode": "code",
                         "exemplar": true,
-                        "expr": "rate(collectd_nlbwmon_ipt_bytes_total{nlbwmon=\"nlbwmon_tx\"}[1m])",
+                        "expr": "rate(collectd_nlbwmon_ipt_bytes_total{nlbwmon=\"nlbwmon_rx\"}[1m])",
                         "interval": "",
                         "legendFormat": "{{type}}",
                         "range": true

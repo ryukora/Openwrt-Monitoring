@@ -1,35 +1,32 @@
-local wanoutagestat = {
-    "downdate",
-    "downmsg",
-    "update",
-    "upmsg",
-    "value"
-}
-
-local pattern = "(%d+-%d+-%d+%d+-+%d+:%d+:%d+)%s+(%S+)%s+(%d+-%d+-%d+%d+-+%d+:%d+:%d+)%s+(%S+)%s+(%d+)"
+-- /tmp/wan_monitor.log is written by internet-outage.sh, one event per line:
+--   2026-12-31-10:00:00 down
+--   2026-12-31-10:02:00 up 120
+-- A "down" line and the next "up" line are one outage (value = seconds).
 
 local function scrape()
-  local wanoutage_table = {}
-  for line in io.lines("/tmp/wan_monitor.log") do
-    local t = {string.match(line, pattern)}
-    if #t == 5 then
-      wanoutage_table[t[1]] = t
+  local file = io.open("/tmp/wan_monitor.log", "r")
+  if not file then return end
+
+  local wanoutage_metric = metric("wanoutage_stats", "counter")
+  local downdate
+
+  for line in file:lines() do
+    local date, msg, seconds = string.match(line, "^(%d+%-%d+%-%d+%-%d+:%d+:%d+)%s+(%a+)%s*(%d*)")
+    if msg == "down" then
+      downdate = date
+    elseif msg == "up" and downdate and seconds ~= "" then
+      wanoutage_metric({
+        downdate = downdate,
+        downmsg = "down",
+        update = date,
+        upmsg = "up",
+        value = seconds
+      }, seconds)
+      downdate = nil
     end
   end
 
-  -- create a new metric
-  wanoutage_metric = metric("wanoutage_stats", "counter")
-
-  -- iterate through the wanoutage_table and add the values to the metric
-  for downdate, wanoutage in pairs(wanoutage_table) do
-    wanoutage_metric({
-      downdate = wanoutage[1],
-      downmsg = wanoutage[2],
-      update = wanoutage[3],
-      upmsg = wanoutage[4],
-      value = wanoutage[5]
-    }, wanoutage[5])
-  end
+  file:close()
 end
 
 return { scrape = scrape }
